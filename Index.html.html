@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Feldmesser</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#12161c;color:#eef;font:15px -apple-system,system-ui,sans-serif;overflow:hidden}
+#c{position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+#top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top,0px) + 8px) 12px 8px;background:rgba(18,22,28,.85)}
+#big{font-size:26px;font-weight:700}#sub{font-size:13px;color:#9ab}
+#bar{position:fixed;bottom:0;left:0;right:0;display:flex;gap:6px;padding:8px 8px calc(env(safe-area-inset-bottom,0px) + 8px);background:rgba(18,22,28,.9);flex-wrap:wrap}
+button,label.b{flex:1;min-width:70px;padding:10px 6px;border:0;border-radius:10px;background:#2a3442;color:#eef;font-size:14px;text-align:center}
+button.on{background:#2e7d5b}
+#panel{position:fixed;left:0;right:0;bottom:0;max-height:65%;overflow:auto;background:#1b222c;padding:12px 12px calc(env(safe-area-inset-bottom,0px) + 12px);display:none;border-radius:16px 16px 0 0}
+#panel h3{margin:10px 0 4px;font-size:14px;color:#9ab}
+.row{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid #2a3442}.row span{flex:1}
+input[type=file]{display:none}
+#urlbox{display:none;position:fixed;left:0;right:0;bottom:0;background:#1b222c;padding:12px 12px calc(env(safe-area-inset-bottom,0px) + 12px);border-radius:16px 16px 0 0;z-index:5;max-height:80%;overflow:auto}
+#urlbox input{width:100%;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #3a4658;background:#12161c;color:#eef;font-size:15px}
+.r2{display:flex;gap:6px;margin:4px 0}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="top"><div id="big">Keine Daten</div><div id="sub">Laden oder Demo starten</div></div>
+<div id="bar">
+<label class="b">Laden<input type="file" id="f" multiple></label>
+<button id="demo">Demo</button><button id="bl">Ebenen</button>
+<button id="bu">URL</button><button id="bm">Messen</button><button id="bc">Zentrieren</button><button id="bs">Sim</button>
+</div>
+<div id="panel"></div>
+<div id="urlbox"><b>Online-Dienst / Datei per URL</b>
+<input id="wu" placeholder="WMS-Adresse, z. B. https://geodienste.hamburg.de/HH_WMS_..." autocapitalize="off">
+<input id="wl" placeholder="Layername(n), kommagetrennt" autocapitalize="off">
+<div class="r2"><button id="wp">Vorlage Hamburg Gebäude</button><button id="wcap">Layer suchen</button></div>
+<div id="wlist"></div>
+<div class="r2"><button id="wadd">WMS hinzufügen</button></div>
+<input id="fu" placeholder="Datei-URL (ZIP, GeoPackage, GeoJSON, WFS-GeoJSON, DXF, TIF)" autocapitalize="off">
+<div class="r2"><button id="fadd">Datei laden</button><button id="wx">Schließen</button></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-asm.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),c=$('c'),g=c.getContext('2d');
+function toast(m){let t=$('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:12px;right:12px;top:110px;background:#2a3442;color:#fff;padding:10px 12px;border-radius:10px;z-index:9;font-size:14px';t.onclick=()=>t.remove();document.body.appendChild(t)}t.textContent=m;clearTimeout(t._t);t._t=setTimeout(()=>t.remove(),9000)}
+window.alert=m=>toast('Fehler: '+m);window.prompt=(m,d)=>d;
+let W,H,ref=null,layers=[],trasse=-1,pos=null,sim=false,measure=false,tpts=[],saved=[],view={x:0,y:0,s:2},dirt=1,watch=null,gpsErr='';
+function size(){const d=devicePixelRatio||1;W=innerWidth;H=innerHeight;c.width=W*d;c.height=H*d;g.setTransform(d,0,0,d,0,0);dirt=1}
+addEventListener('resize',size);size();
+let wt;const dirty=()=>{dirt=1;clearTimeout(wt);wt=setTimeout(()=>window.wmsRefresh&&wmsRefresh(),500)};
+// ---- Projektion (lokale Meter um ref)
+function toXY(lon,lat){if(!ref)ref={lon,lat};return[(lon-ref.lon)*Math.cos(ref.lat*Math.PI/180)*111320,(lat-ref.lat)*110540]}
+function utm(E,N,lon0){const a=6378137,f=1/298.257222101,k0=.9996,e2=f*(2-f),ep=e2/(1-e2),x=(E>1e7?E%1e6:E)-5e5;
+ const mu=(N/k0)/(a*(1-e2/4-3*e2*e2/64-5*e2**3/256)),e1=(1-Math.sqrt(1-e2))/(1+Math.sqrt(1-e2));
+ const p=mu+(3*e1/2-27*e1**3/32)*Math.sin(2*mu)+(21*e1*e1/16-55*e1**4/32)*Math.sin(4*mu)+(151*e1**3/96)*Math.sin(6*mu)+(1097*e1**4/512)*Math.sin(8*mu);
+ const s=Math.sin(p),co=Math.cos(p),t=Math.tan(p),C=ep*co*co,T=t*t,n=a/Math.sqrt(1-e2*s*s),R=a*(1-e2)/Math.pow(1-e2*s*s,1.5),D=x/(n*k0);
+ const lat=p-(n*t/R)*(D*D/2-(5+3*T+10*C-4*C*C-9*ep)*D**4/24+(61+90*T+298*C+45*T*T-252*ep-3*C*C)*D**6/720);
+ const lon=lon0+(D-(1+2*T+C)*D**3/6+(5-2*C+28*T-3*C*C+8*ep+24*T*T)*D**5/120)/co*180/Math.PI;
+ return[lon,lat*180/Math.PI]}
+function conv(srs){srs=+srs;
+ if(srs==25832||srs==4647)return(x,y)=>utm(x,y,9);if(srs==25833)return(x,y)=>utm(x,y,15);
+ if(srs==3857||srs==900913)return(x,y)=>[x/6378137*180/Math.PI,(2*Math.atan(Math.exp(y/6378137))-Math.PI/2)*180/Math.PI];
+ return(x,y)=>[x,y]}
+// ---- WKB / GeoPackage
+function wkb(dv,o,cv,out){const le=dv.getUint8(o)===1;o++;let t=dv.getUint32(o,le)>>>0;o+=4;let z=!!(t&0x80000000);
+ if(t&0x20000000)o+=4;t&=0xffff;if(t>=1000&&t<2000){z=true;t-=1000}
+ const u=()=>{const v=dv.getUint32(o,le);o+=4;return v},rd=()=>{const v=dv.getFloat64(o,le);o+=8;return v},pt=()=>{const x=rd(),y=rd();if(z)rd();return cv(x,y)};
+ if(t==1)out.push({k:'pt',ll:[pt()]});
+ else if(t==2){const n=u(),a=[];for(let i=0;i<n;i++)a.push(pt());out.push({k:'ln',ll:a})}
+ else if(t==3){const r=u();for(let j=0;j<r;j++){const n=u(),a=[];for(let i=0;i<n;i++)a.push(pt());out.push({k:'pg',ll:a})}}
+ else if(t>=4&&t<=7){const n=u();for(let i=0;i<n;i++)o=wkb(dv,o,cv,out)}
+ return o}
+let SQL;
+async function loadGpkg(buf){SQL=SQL||await initSqlJs();const db=new SQL.Database(new Uint8Array(buf));
+ const gc=db.exec("select table_name,column_name,srs_id from gpkg_geometry_columns")[0].values;
+ for(const[tn,cn,srs]of gc){const cv=conv(srs),st=db.prepare('select * from "'+tn+'" limit 150000'),parts=[];
+  while(st.step()){const r=st.getAsObject(),b=r[cn];if(!b||b.length<9||(b[3]&16))continue;
+   const env=[0,32,48,48,64][(b[3]>>1)&7]||0,dv=new DataView(b.buffer,b.byteOffset,b.length),out=[];
+   try{wkb(dv,8+env,cv,out)}catch(e){continue}
+   const key=Object.keys(r).find(k=>k!=cn&&r[k]!=null&&/flur|nummer|nenner|zaehler|name|bez|^id$/i.test(k)),lab=key?String(r[key]):'';
+   out.forEach(p=>{p.l=lab;parts.push(p)})}
+  st.free();addLayer(tn+(gc.length>1?'':'')+' ('+srs+')',parts)}
+ db.close()}
+function loadGeoJSON(txt,name){const j=JSON.parse(txt),parts=[];
+ const geom=(G,l)=>{if(!G)return;const T=G.type,C=G.coordinates,P=a=>a.map(q=>[q[0],q[1]]);
+  if(T=='Point')parts.push({k:'pt',ll:[[C[0],C[1]]],l});else if(T=='MultiPoint')C.forEach(q=>parts.push({k:'pt',ll:[[q[0],q[1]]],l}));
+  else if(T=='LineString')parts.push({k:'ln',ll:P(C),l});else if(T=='MultiLineString')C.forEach(a=>parts.push({k:'ln',ll:P(a),l}));
+  else if(T=='Polygon')C.forEach(a=>parts.push({k:'pg',ll:P(a),l}));else if(T=='MultiPolygon')C.forEach(m=>m.forEach(a=>parts.push({k:'pg',ll:P(a),l})));
+  else if(T=='GeometryCollection')G.geometries.forEach(x=>geom(x,l))};
+ (j.features||[j]).forEach(f=>{const p=f.properties||{},k=Object.keys(p).find(k=>/flur|nummer|name|bez|id/i.test(k));geom(f.geometry||f,k?String(p[k]):'')});
+ addLayer(name,parts)}
+function addLayer(name,parts){parts.forEach(p=>{if(p.ll){p.pts=p.ll.map(q=>toXY(q[0],q[1]));delete p.ll}});
+ layers.push({name,parts,vis:true});if(trasse<0&&parts.some(p=>p.k=='ln'))trasse=layers.length-1;fit(parts);stat()}
+function fit(parts){let a=1e12,b=1e12,c2=-1e12,d=-1e12;parts.forEach(p=>p.pts.forEach(q=>{a=Math.min(a,q[0]);c2=Math.max(c2,q[0]);b=Math.min(b,q[1]);d=Math.max(d,q[1])}));
+ if(a>c2)return;view.x=(a+c2)/2;view.y=(b+d)/2;view.s=Math.min(W/Math.max(c2-a,1),H/Math.max(d-b,1))*.8;dirty()}
+$('f').onchange=async e=>{for(const f of e.target.files){try{const buf=await f.arrayBuffer(),h=new TextDecoder().decode(new Uint8Array(buf,0,15));
+ const u=new Uint8Array(buf,0,4);if(/\.(jgw|jpgw|pgw|wld|tfw)$/i.test(f.name))continue;else if(/\.zip$/i.test(f.name)||(u[0]==80&&u[1]==75))await loadZip(buf,f.name);else if(/\.(jpe?g|png)$/i.test(f.name))await loadImg(f,e.target.files);else if(h.startsWith('SQLite format'))await loadGpkg(buf);else if((u[0]==73&&u[1]==73)||(u[0]==77&&u[1]==77))await loadTif(buf,f.name);else if(/\.dxf$/i.test(f.name))loadDxf(new TextDecoder('latin1').decode(buf),f.name);else loadGeoJSON(new TextDecoder().decode(buf),f.name)}catch(er){alert('Fehler bei '+f.name+': '+er.message)}}e.target.value=''};
+// ---- DXF (ASCII): LINE, LWPOLYLINE, POLYLINE
+function loadDxf(txt,name){const srs=+prompt('Koordinatensystem (EPSG) der DXF-Datei:','25832')||25832,cv=conv(srs),L=txt.split(/\r?\n/),ent=[],parts=[];let e=null,sec='';
+ for(let i=0;i+1<L.length;i+=2){const c=+L[i].trim(),v=L[i+1].trim();
+  if(c==0){if(v=='ENDSEC')sec='';e={t:v,s:sec,xs:[],ys:[],f:0};ent.push(e)}
+  else if(e){if(c==2&&e.t=='SECTION')sec=v;else if(c==10)e.xs.push(+v);else if(c==20)e.ys.push(+v);else if(c==11)e.x2=+v;else if(c==21)e.y2=+v;else if(c==70)e.f=+v}}
+ const add=p=>{if(p.length>1)parts.push({k:'ln',ll:p.map(q=>cv(q[0],q[1])),l:''})};let pl=null;
+ ent.forEach(e=>{if(e.s!='ENTITIES')return;
+  if(e.t=='LINE'&&e.xs.length&&e.x2!=null)add([[e.xs[0],e.ys[0]],[e.x2,e.y2]]);
+  else if(e.t=='LWPOLYLINE'){const p=e.xs.map((x,i)=>[x,e.ys[i]]);if(e.f&1)p.push(p[0]);add(p)}
+  else if(e.t=='POLYLINE')pl=[];
+  else if(e.t=='VERTEX'&&pl&&e.xs.length)pl.push([e.xs[0],e.ys[0]]);
+  else if(e.t=='SEQEND'&&pl){add(pl);pl=null}});
+ if(!parts.length){alert('Keine Linien in der DXF gefunden (unterstützt: LINE, LWPOLYLINE, POLYLINE, ASCII-DXF).');return}
+ addLayer(name,parts)}
+// ---- GeoTIFF als Hintergrund
+async function loadTif(buf,name){if(!window.GeoTIFF)throw new Error('GeoTIFF-Bibliothek nicht geladen');
+ const t=await GeoTIFF.fromArrayBuffer(buf),im=await t.getImage(),k=im.getGeoKeys()||{};let srs=k.ProjectedCSTypeGeoKey||k.GeographicTypeGeoKey;
+ if(!srs||srs==32767)srs=+prompt('Das Raster hat kein Koordinatensystem. EPSG-Code:','25832');
+ const bb=im.getBoundingBox(),w0=im.getWidth(),h0=im.getHeight(),sc=Math.min(1,3072/Math.max(w0,h0)),w=Math.round(w0*sc),h=Math.round(h0*sc),n=im.getSamplesPerPixel();
+ const r=await im.readRasters({width:w,height:h,interleave:true});let mx=0;for(let i=0;i<r.length;i+=7)if(r[i]>mx)mx=r[i];const fc=mx>255?255/mx:1;
+ const cv=document.createElement('canvas');cv.width=w;cv.height=h;const cx=cv.getContext('2d'),id=cx.createImageData(w,h),D=id.data;
+ for(let i=0;i<w*h;i++){const o=i*n;D[i*4]=r[o]*fc;D[i*4+1]=r[n>2?o+1:o]*fc;D[i*4+2]=r[n>2?o+2:o]*fc;D[i*4+3]=n==4?r[o+3]*fc:255}
+ cx.putImageData(id,0,0);const c2=conv(srs),P=(x,y)=>{const q=c2(x,y);return toXY(q[0],q[1])},tl=P(bb[0],bb[3]),tr=P(bb[2],bb[3]),bl=P(bb[0],bb[1]);
+ layers.push({name:name+' (Raster)',raster:{cv,tl,tr,bl},parts:[],vis:true});fit([{pts:[tl,tr,bl,[tr[0]+bl[0]-tl[0],tr[1]+bl[1]-tl[1]]]}]);stat()}
+// ---- Bilder (JPG/PNG + Weltdatei), auch als ZIP; Kacheln werden erst beim Anzeigen dekodiert
+let lastSrs=null;const askSrs=()=>{if(!lastSrs)lastSrs=+prompt('Koordinatensystem (EPSG) der Bilder:','25832')||25832;return lastSrs};
+function imgSize(u){if(u[0]==255&&u[1]==216){let i=2;while(i<u.length-9){if(u[i]!=255){i++;continue}const m=u[i+1];if(m>=192&&m<=207&&m!=196&&m!=200&&m!=204)return[(u[i+7]<<8)|u[i+8],(u[i+5]<<8)|u[i+6]];i+=2+((u[i+2]<<8)|u[i+3])}return null}
+ if(u[1]==80)return[((u[16]<<24)|(u[17]<<16)|(u[18]<<8)|u[19])>>>0,((u[20]<<24)|(u[21]<<16)|(u[22]<<8)|u[23])>>>0];return null}
+function mkTile(blob,u8,wf,cv){const sz=imgSize(u8);if(!sz)throw new Error('Bildgröße nicht lesbar');const[w,h]=sz,[A,D,B,E,C,F]=wf;
+ const x0=C-A/2-B/2,y0=F-D/2-E/2,P=(px,py)=>{const q=cv(A*px+B*py+x0,D*px+E*py+y0);return toXY(q[0],q[1])};
+ return{blob,w,h,tl:P(0,0),tr:P(w,0),bl:P(0,h)}}
+function addTiles(name,tiles){layers.push({name:name+' ('+tiles.length+' Kacheln)',tiles,parts:[],vis:true});
+ toast(name+': '+tiles.length+' Kachel(n), '+tiles[0].w+'×'+tiles[0].h+' px');if(layers.length==1){const t=tiles[0];fit([{pts:[t.tl,t.tr,t.bl,[t.tr[0]+t.bl[0]-t.tl[0],t.tr[1]+t.bl[1]-t.tl[1]]]}])}stat();dirty()}
+async function decodeImg(b,w,h){const k=Math.min(1,2560/Math.max(w||1,h||1)),rw=Math.round((w||1)*k),rh=Math.round((h||1)*k);
+ if(k<1){try{return await createImageBitmap(b,{resizeWidth:rw,resizeHeight:rh,resizeQuality:'medium'})}catch(e){}}
+ let im;try{im=await createImageBitmap(b)}catch(e){const i=new Image();i.src=URL.createObjectURL(b);await i.decode();im=i}
+ if(k<1){const cv=document.createElement('canvas');cv.width=rw;cv.height=rh;cv.getContext('2d').drawImage(im,0,0,rw,rh);im.close&&im.close();return cv}
+ return im}
+function trim(){const all=[];layers.forEach(L=>(L.tiles||[]).forEach(t=>t.bmp&&!t.keep&&all.push(t)));all.sort((a,b)=>(b.t||0)-(a.t||0));all.slice(4).forEach(t=>{t.bmp.close&&t.bmp.close();t.bmp=null;t.busy=0})}
+async function loadZip(buf,name){if(!window.JSZip)throw new Error('ZIP-Bibliothek nicht geladen');const z=await JSZip.loadAsync(buf),names=Object.keys(z.files).filter(n=>!z.files[n].dir),tiles=[],cv=conv(askSrs());
+ for(const n of names){const m=n.match(/^(.*)\.(jpe?g|png)$/i);if(!m)continue;
+  const wn=names.find(x=>x.toLowerCase().startsWith(m[1].toLowerCase()+'.')&&/\.(jgw|jpgw|pgw|wld)$/i.test(x));if(!wn)continue;
+  const wf=(await z.file(wn).async('string')).trim().split(/\s+/).map(Number),u=await z.file(n).async('uint8array');
+  try{tiles.push(mkTile(new Blob([u],{type:/png$/i.test(n)?'image/png':'image/jpeg'}),u,wf,cv))}catch(e){}}
+ if(!tiles.length)throw new Error('Keine Paare aus Bild und Weltdatei (jpg+jgw) im ZIP gefunden');addTiles(name,tiles)}
+async function loadImg(f,files){const m=f.name.match(/^(.*)\.[^.]+$/),w=[...files].find(x=>x!==f&&x.name.startsWith(m[1]+'.')&&/\.(jgw|jpgw|pgw|wld)$/i.test(x.name));
+ if(!w)throw new Error('Weltdatei (.jgw) zu '+f.name+' fehlt. Beide Dateien gemeinsam auswählen.');
+ const u=new Uint8Array(await f.arrayBuffer()),wf=(await w.text()).trim().split(/\s+/).map(Number);addTiles(f.name,[mkTile(new Blob([u],{type:f.type||'image/jpeg'}),u,wf,conv(askSrs()))])}
+// ---- Demo
+$('demo').onclick=()=>{if(!ref)ref=pos?{...pos.ll}:{lon:8.6821,lat:50.1109};const P=[];
+ for(let i=0;i<5;i++)for(let j=0;j<4;j++){const x=i*32-80,y=j*42-80;P.push({k:'pg',pts:[[x,y],[x+30,y],[x+30,y+40],[x,y+40],[x,y]],l:(i*4+j+1)+'/'+(j+1)})}
+ layers.push({name:'Demo Flurstücke',parts:P,vis:true});
+ layers.push({name:'Demo Trasse',parts:[{k:'ln',pts:[[-100,-90],[-20,-20],[40,10],[110,70]],l:'Trasse'}],vis:true});trasse=layers.length-1;
+ view={x:0,y:0,s:3.2};sim=true;$('bs').classList.add('on');pos={x:-30,y:-30,acc:3,ll:ref};stat();upd();dirty()};
+// ---- Geometrie
+function segD(p,a,b){const dx=b[0]-a[0],dy=b[1]-a[1],L=dx*dx+dy*dy;let t=L?((p[0]-a[0])*dx+(p[1]-a[1])*dy)/L:0;t=Math.max(0,Math.min(1,t));
+ const f=[a[0]+t*dx,a[1]+t*dy];return{d:Math.hypot(p[0]-f[0],p[1]-f[1]),f}}
+function nearest(p){const L=layers[trasse];if(!L)return null;let best=null;
+ L.parts.forEach(q=>{for(let i=0;i<q.pts.length-1;i++){const r=segD(p,q.pts[i],q.pts[i+1]);if(!best||r.d<best.d)best=r}});return best}
+// ---- GPS
+function gps(){if(!navigator.geolocation){gpsErr='Kein GPS im Browser';return}
+ watch=navigator.geolocation.watchPosition(e=>{gpsErr='';if(sim)return;const[x,y]=toXY(e.coords.longitude,e.coords.latitude);
+  const first=!pos;pos={x,y,acc:e.coords.accuracy,ll:{lon:e.coords.longitude,lat:e.coords.latitude}};if(first&&!layers.length){view.x=x;view.y=y;view.s=2}upd()},
+ er=>{gpsErr='GPS: '+er.message+' (Sim nutzen oder Seite direkt in Safari öffnen)';stat()},{enableHighAccuracy:true,maximumAge:0,timeout:20000})}
+function upd(){if(measure)return stat();stat();dirty()}
+function stat(){let big='Keine Daten',sub='Laden oder Demo starten';
+ if(measure){const n=tpts.length;big=n==2?fmt(Math.hypot(tpts[0][0]-tpts[1][0],tpts[0][1]-tpts[1][1])):n==1?'Punkt A gesetzt':'Messen';
+  sub=n==0?'Karte verschieben, Fadenkreuz auf Startpunkt, dann tippen':n==1?'Fadenkreuz auf Zielpunkt (z. B. Trasse) schieben, dann tippen':'Abstand A–B. Tippen startet eine neue Messung'}
+ else if(layers.length){big=pos?(nearest(pos)?fmt(nearest(pos).d):'–'):'–';sub=pos?('Abstand zur Trasse · GPS ±'+pos.acc.toFixed(0)+' m'+(sim?' · SIM':'')):(gpsErr||'Warte auf GPS …');if(trasse<0)sub+=' · keine Trasse gewählt'}
+ else if(gpsErr)sub=gpsErr;
+ $('big').textContent=big;$('sub').textContent=sub;dirty()}
+const fmt=d=>d.toFixed(2)+' m';
+// ---- Zeichnen
+const sx=x=>W/2+(x-view.x)*view.s,sy=y=>H/2-(y-view.y)*view.s;
+function draw(){g.clearRect(0,0,W,H);g.fillStyle='#12161c';g.fillRect(0,0,W,H);g.lineJoin='round';
+ layers.forEach(L=>{if(!L.vis)return;(L.tiles||(L.raster?[L.raster]:[])).forEach(R=>{const a=[sx(R.tl[0]),sy(R.tl[1])],b=[sx(R.tr[0]),sy(R.tr[1])],d=[sx(R.bl[0]),sy(R.bl[1])],e=[b[0]+d[0]-a[0],b[1]+d[1]-a[1]];
+  if(Math.max(a[0],b[0],d[0],e[0])<0||Math.min(a[0],b[0],d[0],e[0])>W||Math.max(a[1],b[1],d[1],e[1])<0||Math.min(a[1],b[1],d[1],e[1])>H||Math.hypot(b[0]-a[0],b[1]-a[1])<30)return;
+  const im=R.cv||R.bmp;R.t=performance.now();if(!im){if(R.blob&&!R.busy){R.busy=1;decodeImg(R.blob,R.w,R.h).then(x=>{R.bmp=x;dirty();trim()}).catch(er=>{R.busy=0;R.blob=null;toast('Bild nicht darstellbar (zu groß?): '+er)})}return}
+  const w=im.width,h=im.height;g.save();g.transform((b[0]-a[0])/w,(b[1]-a[1])/w,(d[0]-a[0])/h,(d[1]-a[1])/h,a[0],a[1]);g.drawImage(im,0,0);g.restore()})});
+ layers.forEach((L,i)=>{if(!L.vis)return;L.parts.forEach(p=>{
+  if(p.k=='pt'){g.fillStyle='#ffd54f';g.beginPath();g.arc(sx(p.pts[0][0]),sy(p.pts[0][1]),4,0,7);g.fill();return}
+  g.beginPath();p.pts.forEach((q,j)=>j?g.lineTo(sx(q[0]),sy(q[1])):g.moveTo(sx(q[0]),sy(q[1])));
+  if(p.k=='pg'){g.fillStyle='rgba(120,160,255,.10)';g.fill();g.strokeStyle='#7f9fcf';g.lineWidth=1}
+  else{g.strokeStyle=i==trasse?'#ff5252':'#ffb74d';g.lineWidth=i==trasse?3.5:2}g.stroke();
+  if(p.k=='pg'&&p.l&&view.s>2.5){let a=0,b=0;p.pts.forEach(q=>{a+=q[0];b+=q[1]});g.fillStyle='#bcd';g.font='11px sans-serif';g.textAlign='center';g.fillText(p.l,sx(a/p.pts.length),sy(b/p.pts.length))}})});
+ const near=pos&&nearest(pos);
+ if(pos){g.fillStyle='rgba(66,165,245,.18)';g.beginPath();g.arc(sx(pos.x),sy(pos.y),Math.max(pos.acc*view.s,6),0,7);g.fill();
+  if(near&&!measure){g.strokeStyle='#ffee58';g.lineWidth=2;g.setLineDash([6,4]);g.beginPath();g.moveTo(sx(pos.x),sy(pos.y));g.lineTo(sx(near.f[0]),sy(near.f[1]));g.stroke();g.setLineDash([]);
+   g.fillStyle='#ffee58';g.beginPath();g.arc(sx(near.f[0]),sy(near.f[1]),4,0,7);g.fill()}
+  g.fillStyle='#42a5f5';g.strokeStyle='#fff';g.lineWidth=2;g.beginPath();g.arc(sx(pos.x),sy(pos.y),7,0,7);g.fill();g.stroke()}
+ if(measure){g.fillStyle='#69f0ae';g.strokeStyle='#69f0ae';g.lineWidth=2;tpts.forEach((q,i)=>{g.beginPath();g.arc(sx(q[0]),sy(q[1]),6,0,7);g.fill();g.fillText&&(g.font='12px sans-serif',g.textAlign='left',g.fillText('AB'[i],sx(q[0])+9,sy(q[1])-9))});
+  if(tpts.length){const A=tpts[0],B=tpts.length==2?tpts[1]:[view.x,view.y],d=Math.hypot(A[0]-B[0],A[1]-B[1]);g.beginPath();g.moveTo(sx(A[0]),sy(A[1]));g.lineTo(sx(B[0]),sy(B[1]));g.stroke();if(d>0.005){const t=d.toFixed(2)+' m',mx=(sx(A[0])+sx(B[0]))/2,my=(sy(A[1])+sy(B[1]))/2;g.font='bold 16px sans-serif';g.textAlign='center';const w=g.measureText(t).width+12;g.fillStyle='rgba(18,22,28,.85)';g.fillRect(mx-w/2,my-12,w,24);g.fillStyle='#69f0ae';g.fillText(t,mx,my+6)}}
+  g.strokeStyle='#fff';g.lineWidth=1.5;const cx=W/2,cy=H/2;g.beginPath();g.moveTo(cx-26,cy);g.lineTo(cx+26,cy);g.moveTo(cx,cy-26);g.lineTo(cx,cy+26);g.stroke();g.beginPath();g.arc(cx,cy,10,0,7);g.stroke()}
+ // Maßstab
+ let m=[1,2,5,10,20,50,100,200,500,1000].find(v=>v*view.s>60)||1000;g.strokeStyle='#fff';g.fillStyle='#fff';g.lineWidth=2;g.beginPath();g.moveTo(14,H-96);g.lineTo(14+m*view.s,H-96);g.stroke();g.font='12px sans-serif';g.textAlign='left';g.fillText(m+' m',14,H-102)}
+(function loop(){if(dirt){dirt=0;draw()}requestAnimationFrame(loop)})();
+// ---- Touch
+const P=new Map();let tap=null,pd=0;
+c.onpointerdown=e=>{c.setPointerCapture(e.pointerId);P.set(e.pointerId,[e.clientX,e.clientY]);tap={x:e.clientX,y:e.clientY,t:Date.now(),m:0};pd=0};
+c.onpointermove=e=>{const o=P.get(e.pointerId);if(!o)return;const n=[e.clientX,e.clientY];P.set(e.pointerId,n);
+ if(P.size==1){view.x-=(n[0]-o[0])/view.s;view.y+=(n[1]-o[1])/view.s;if(tap)tap.m+=Math.abs(n[0]-o[0])+Math.abs(n[1]-o[1])}
+ else if(P.size==2){const[a,b]=[...P.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pd)view.s=Math.min(300,Math.max(.05,view.s*d/pd));pd=d;tap=null}dirty()};
+c.onpointerup=e=>{P.delete(e.pointerId);if(tap&&tap.m<8&&Date.now()-tap.t<400)onTap(tap.x,tap.y);tap=null;pd=0};
+c.onpointercancel=e=>{P.delete(e.pointerId);tap=null};
+function onTap(x,y){const w=[view.x+(x-W/2)/view.s,view.y-(y-H/2)/view.s];
+ if(measure){if(tpts.length>=2)tpts=[];tpts.push([view.x,view.y]);stat()}
+ else if(sim){pos={x:w[0],y:w[1],acc:3,ll:ref||{lon:0,lat:0}};upd()}}
+// ---- Buttons / Panel
+$('bc').onclick=()=>{if(pos){view.x=pos.x;view.y=pos.y;dirty()}};
+$('bs').onclick=e=>{sim=!sim;e.target.classList.toggle('on',sim);if(!sim&&pos)pos=null;stat()};
+$('bm').onclick=e=>{measure=!measure;tpts=[];e.target.classList.toggle('on',measure);stat();panel()};
+$('bl').onclick=()=>{const p=$('panel');p.style.display=p.style.display=='block'?'none':'block';panel()};
+function panel(){const p=$('panel');if(p.style.display!='block'&&!measure)return;
+ let h='<button id="x" style="width:100%;margin-bottom:6px">Schließen</button>';
+ if(measure){h+='<button id="sv" style="width:100%;margin-bottom:6px">Messung speichern</button>'}
+ h+='<h3>Ebenen (● = Trasse für Abstand)</h3>';
+ layers.forEach((L,i)=>h+='<div class="row"><input type="checkbox" data-v="'+i+'" '+(L.vis?'checked':'')+'><span>'+L.name+' ('+L.parts.length+')</span><input type="radio" name="t" data-t="'+i+'" '+(i==trasse?'checked':'')+'></div>');
+ h+='<h3>Messungen ('+saved.length+')</h3>';saved.forEach(s=>h+='<div class="row"><span>'+s+'</span></div>');
+ if(saved.length)h+='<button id="cp" style="width:100%;margin-top:8px">CSV kopieren</button>';
+ p.innerHTML=h;if(measure&&p.style.display!='block')p.style.display='block';
+ p.querySelectorAll('[data-v]').forEach(e=>e.onchange=()=>{layers[e.dataset.v].vis=e.checked;dirty()});
+ p.querySelectorAll('[data-t]').forEach(e=>e.onchange=()=>{trasse=+e.dataset.t;stat()});
+ $('x').onclick=()=>{p.style.display='none'};
+ if($('sv'))$('sv').onclick=()=>{if(!tpts.length)return;const t=new Date().toISOString(),q=tpts.map(a=>{const r=nearest(a);return r?r.d.toFixed(2):''});
+  const ab=tpts.length==2?Math.hypot(tpts[0][0]-tpts[1][0],tpts[0][1]-tpts[1][1]).toFixed(2):'';
+  const gl=tpts.map(a=>{const ll=ref?[ref.lon+a[0]/(111320*Math.cos(ref.lat*Math.PI/180)),ref.lat+a[1]/110540]:[0,0];return ll[1].toFixed(7)+';'+ll[0].toFixed(7)});
+  saved.push(t+';'+gl[0]+';'+(q[0]||'')+';'+(gl[1]||';')+';'+(q[1]||'')+';'+ab);panel()};
+ if($('cp'))$('cp').onclick=async()=>{const t='Zeit;LatA;LonA;AbstandA_Trasse;LatB;LonB;AbstandB_Trasse;Abstand_AB\n'+saved.join('\n');
+  try{await navigator.clipboard.writeText(t);alert('CSV kopiert')}catch(e){prompt('CSV:',t)}}}
+// ---- Online-Dienste (nur in der selbst gehosteten Version)
+function xyToLL(x,y){return[ref.lon+x/(111320*Math.cos(ref.lat*Math.PI/180)),ref.lat+y/110540]}
+function ensureRef(){if(!ref){ref=pos&&pos.ll?{...pos.ll}:{lon:10.21,lat:53.49};if(!pos)toast('Keine Position vorhanden, Karte startet bei Hamburg-Bergedorf.')}}
+function wmsRefresh(){if(!ref)return;layers.forEach(L=>{if(!L.wms||!L.vis)return;const hw=W/2/view.s*1.15,hh=H/2/view.s*1.15;
+ if(hw*2>4000)return;const k=[view.x,view.y,view.s].join();if(L.last===k)return;L.last=k;const seq=L.seq=(L.seq||0)+1;
+ const a=xyToLL(view.x-hw,view.y-hh),b=xyToLL(view.x+hw,view.y+hh),wp=Math.min(1400,Math.round(hw*2*view.s*1.5)),hp=Math.min(1400,Math.round(hh*2*view.s*1.5));
+ const base=L.wms.url.split('?')[0],q='SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS='+encodeURIComponent(L.wms.layers)+'&STYLES=&CRS=EPSG:4326&BBOX='+[a[1],a[0],b[1],b[0]].join()+'&WIDTH='+wp+'&HEIGHT='+hp+'&FORMAT=image/png&TRANSPARENT=TRUE';
+ const im=new Image(),tl=[view.x-hw,view.y+hh],tr=[view.x+hw,view.y+hh],bl=[view.x-hw,view.y-hh];
+ im.onload=()=>{if(seq!=L.seq)return;L.tiles=[{bmp:im,keep:1,tl,tr,bl,t:performance.now()}];dirt=1};
+ im.onerror=()=>{if(seq==L.seq){L.last=null;toast('WMS lieferte kein Bild. Layername oder Adresse prüfen.')}};im.src=base+'?'+q})}
+window.wmsRefresh=wmsRefresh;
+async function loadUrlFile(u){const r=await fetch(u);if(!r.ok)throw new Error('HTTP '+r.status);const buf=await r.arrayBuffer(),name=decodeURIComponent(u.split('?')[0].split('/').pop())||'datei',h=new TextDecoder().decode(new Uint8Array(buf,0,15)),b4=new Uint8Array(buf,0,4);
+ if(/\.zip$/i.test(name)||(b4[0]==80&&b4[1]==75))await loadZip(buf,name);else if(h.startsWith('SQLite format'))await loadGpkg(buf);else if((b4[0]==73&&b4[1]==73)||(b4[0]==77&&b4[1]==77))await loadTif(buf,name);else if(/\.dxf$/i.test(name))loadDxf(new TextDecoder('latin1').decode(buf),name);else loadGeoJSON(new TextDecoder().decode(buf),name)}
+$('bu').onclick=()=>{$('urlbox').style.display='block'};$('wx').onclick=()=>{$('urlbox').style.display='none'};
+$('wp').onclick=()=>{$('wu').value='https://geodienste.hamburg.de/HH_WMS_INSPIRE_Gebaeude_2D_ALKIS';$('wl').value='BU.Building'};
+$('wadd').onclick=()=>{const u=$('wu').value.trim(),l=$('wl').value.trim();if(!/^https:\/\//.test(u)||!l){toast('Bitte https-Adresse und Layernamen eintragen.');return}
+ ensureRef();layers.push({name:'WMS: '+l,wms:{url:u,layers:l},parts:[],tiles:[],vis:true});$('urlbox').style.display='none';stat();wmsRefresh()};
+$('wcap').onclick=async()=>{const u=$('wu').value.trim().split('?')[0];if(!u){toast('Zuerst die WMS-Adresse eintragen.');return}
+ try{const r=await fetch(u+'?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0'),x=new DOMParser().parseFromString(await r.text(),'text/xml'),n=[...x.getElementsByTagName('Layer')].map(e=>[...e.children].find(c=>c.localName=='Name')).filter(Boolean).map(e=>e.textContent).slice(0,30);
+  const box=$('wlist');box.innerHTML='';n.forEach(v=>{const b=document.createElement('button');b.textContent=v;b.style.cssText='margin:3px;flex:none';b.onclick=()=>{$('wl').value=v};box.appendChild(b)});if(!n.length)toast('Keine Layer gefunden.')}
+ catch(e){toast('Layerliste nicht abrufbar (Server erlaubt keinen Zugriff). Layernamen von Hand eintragen.')}};
+$('fadd').onclick=async()=>{const u=$('fu').value.trim();if(!/^https:\/\//.test(u)){toast('Bitte eine https-Adresse eintragen.');return}
+ try{toast('Lade …');await loadUrlFile(u);$('urlbox').style.display='none'}catch(e){toast('Download fehlgeschlagen: '+e.message+' (Server erlaubt evtl. keinen Zugriff von fremden Seiten)')}};
+gps();
+</script></body></html>
